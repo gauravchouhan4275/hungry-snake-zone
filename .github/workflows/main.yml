@@ -1,4 +1,4 @@
-name: Build Game
+name: Build Play Store AAB
 on: [push, workflow_dispatch]
 jobs:
   build:
@@ -8,9 +8,72 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - run: npm install --legacy-peer-deps
-      - run: npx vite build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/setup-java@v4
         with:
-          name: dist-game
-          path: dist
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install & Build Web App
+        run: |
+          npm install --legacy-peer-deps
+          npx vite build
+
+      - name: Setup Capacitor Android & AdMob
+        run: |
+          npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor-community/admob --legacy-peer-deps
+          npx cap init "Hungry Snake Zone" "com.gauravapps.hungrysnakezone" --web-dir dist
+          npx cap add android
+
+      - name: Configure Portrait, App Icon & AdMob IDs
+        run: |
+          # Set App Icon
+          mkdir -p android/app/src/main/res/mipmap-xxxhdpi
+          cp file_*.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png || true
+          cp file_*.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png || true
+
+          # Lock Portrait Orientation & Add AdMob App ID in AndroidManifest.xml
+          sed -i 's/android:name=".MainActivity"/android:name=".MainActivity" android:screenOrientation="portrait"/g' android/app/src/main/AndroidManifest.xml
+          sed -i 's/<\/application>/<meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="ca-app-pub-9097815051260752~5273901496"\/><\/application>/g' android/app/src/main/AndroidManifest.xml
+
+          # Inject AdMob Banner & Rewarded Bridge into index.html
+          cat << 'EOF' >> dist/index.html
+          <script type="module">
+            import { AdMob, BannerAdSize, BannerAdPosition } from '@capacitor-community/admob';
+            window.addEventListener('load', async () => {
+              try {
+                await AdMob.initialize({ initializeForTesting: false });
+                await AdMob.showBanner({
+                  adId: 'ca-app-pub-9097815051260752/9759941413',
+                  adSize: BannerAdSize.ADAPTIVE_BANNER,
+                  position: BannerAdPosition.BOTTOM_CENTER,
+                  margin: 0
+                });
+              } catch (e) {}
+            });
+            window.showRewardedAd = async () => {
+              try {
+                await AdMob.prepareRewardVideoAd({ adId: 'ca-app-pub-9097815051260752/6942206381' });
+                await AdMob.showRewardVideoAd();
+              } catch (e) {}
+            };
+          </script>
+          EOF
+          npx cap copy android
+
+      - name: Generate Keystore & Build Signed AAB + APK
+        run: |
+          cd android
+          keytool -genkey -v -keystore release.keystore -alias snakekey -keyalg RSA -keysize 2048 -validity 10000 -storepass gaurav123 -keypass gaurav123 -dname "CN=Gaurav Chauhan, OU=Games, O=GauravApps, L=Jodhpur, ST=Rajasthan, C=IN"
+          ./gradlew bundleRelease assembleRelease \
+            -Pandroid.injected.signing.store.file=$PWD/release.keystore \
+            -Pandroid.injected.signing.store.password=gaurav123 \
+            -Pandroid.injected.signing.key.alias=snakekey \
+            -Pandroid.injected.signing.key.password=gaurav123
+
+      - name: Upload Play Store AAB & Test APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hungry-Snake-Zone-PlayStore
+          path: |
+            android/app/build/outputs/bundle/release/*.aab
+            android/app/build/outputs/apk/release/*.apk
