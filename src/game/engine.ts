@@ -18,11 +18,18 @@ import {
   TOTAL_ARENA_PLAYERS,
   getAcc,
   getSkin,
-  shadeColor,
 } from './config';
 import { SoundEngine } from './sound';
 import { SpatialGrid } from './spatialGrid';
-import { buildAllSprites, createHexPattern, type SpriteMap } from './sprites';
+import {
+  LOOT_ORB_DRAW_SCALE,
+  SEG_DRAW_SCALE,
+  buildAllSprites,
+  createHexPattern,
+  getLootOrbSprite,
+  getSegmentSprite,
+  type SpriteMap,
+} from './sprites';
 import type {
   ActiveBuffBadge,
   ChestState,
@@ -58,7 +65,11 @@ export class WormsArenaEngine implements WormWorldView {
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D;
   private minimapCanvas: HTMLCanvasElement | null = null;
+  private minimapCtx: CanvasRenderingContext2D | null = null;
   private previewCanvas: HTMLCanvasElement | null = null;
+  private previewCtx: CanvasRenderingContext2D | null = null;
+  private previewWorm: Worm | null = null;
+  private vignetteCanvas: HTMLCanvasElement | null = null;
 
   private readonly callbacks: EngineCallbacks;
   public readonly audio = new SoundEngine();
@@ -72,6 +83,8 @@ export class WormsArenaEngine implements WormWorldView {
   private rafId = 0;
   private lastTime = performance.now();
   private hudAccum = 0;
+  private foodRecycleAccum = 0;
+  private frameCount = 0;
 
   public state: GameState = 'menu';
   private paused = false;
@@ -96,6 +109,7 @@ export class WormsArenaEngine implements WormWorldView {
   public readonly tmpFoodList: FoodItem[] = [];
   public readonly tmpSegList: SegmentGridEntry[] = [];
   private readonly visibleFoodList: FoodItem[] = [];
+  private readonly segEntryPool: SegmentGridEntry[] = [];
 
   private camX = 0;
   private camY = 0;
@@ -116,11 +130,22 @@ export class WormsArenaEngine implements WormWorldView {
   private missionIdx = 0;
   private missionTimeLeft = ARENA_MISSIONS[0].duration;
 
-  // Input state
-  private joy = { active: false, id: null as number | null, startX: 0, startY: 0, dx: 0, dy: 0 };
+  // Input state (hybrid tethered floating joystick + direct finger-following)
+  private joy = {
+    active: false,
+    id: null as number | null,
+    startX: 0,
+    startY: 0,
+    currX: 0,
+    currY: 0,
+    dx: 0,
+    dy: 0,
+    dragged: false,
+  };
   private boostPressed = false;
   private doubleTapBoostId: number | null = null;
   private lastTapTime = 0;
+  private lastTouchTime = 0;
   private mouseDown = false;
   private keys: Record<string, boolean> = {};
 
@@ -145,10 +170,12 @@ export class WormsArenaEngine implements WormWorldView {
 
   public setMinimapCanvas(canvas: HTMLCanvasElement | null): void {
     this.minimapCanvas = canvas;
+    this.minimapCtx = canvas ? canvas.getContext('2d') : null;
   }
 
   public setPreviewCanvas(canvas: HTMLCanvasElement | null): void {
     this.previewCanvas = canvas;
+    this.previewCtx = canvas ? canvas.getContext('2d') : null;
   }
 
   public setMuted(muted: boolean): void {
@@ -295,6 +322,56 @@ export class WormsArenaEngine implements WormWorldView {
     return { x: Math.cos(a) * dist, y: Math.sin(a) * dist };
   }
 
+  private spawnNearPlayerClusterPoint(): { x: number; y: number } {
+    if (this.player && this.player.alive) {
+      const ang = Math.random() * Math.PI * 2;
+      const dist = 780 + Math.random() * 1750;
+      const fx = this.player.x + Math.cos(ang) * dist;
+      const fy = this.player.y + Math.sin(ang) * dist;
+      const rad = Math.sqrt(fx * fx + fy * fy);
+      const maxR = ARENA_RADIUS - 160;
+      if (rad > maxR) {
+        return { x: (fx / rad) * maxR, y: (fy / rad) * maxR };
+      }
+      return { x: fx, y: fy };
+    }
+    return this.randomArenaPoint(120);
+  }
+
+  private recycleDistantFood(): void {
+    if (this.state !== 'playing' || !this.player || !this.player.alive) return;
+    const px = this.player.x;
+    const py = this.player.y;
+    const farDistSq = 3400 * 3400;
+    let moved = 0;
+    const maxMove = 36;
+
+    // Pick 3 mini-cluster centers just beyond the player's current screen so food feels lush everywhere
+    const c1 = this.spawnNearPlayerClusterPoint();
+    const c2 = this.spawnNearPlayerClusterPoint();
+    const c3 = this.spawnNearPlayerClusterPoint();
+    const centers = [c1, c2, c3];
+
+    for (let i = 0; i < this.foods.length && moved < maxMove; i++) {
+      const f = this.foods[i];
+      if (f._eaten || f.isLootOrb) continue;
+      const dx = f.x - px;
+      const dy = f.y - py;
+      if (dx * dx + dy * dy > farDistSq) {
+        const ctr = centers[moved % 3];
+        const a = Math.random() * Math.PI * 2;
+        const d = Math.sqrt(Math.random()) * 260;
+        const nx = ctr.x + Math.cos(a) * d;
+        const ny = ctr.y + Math.sin(a) * d;
+        if (nx * nx + ny * ny < (ARENA_RADIUS - 150) * (ARENA_RADIUS - 150)) {
+          f.x = nx;
+          f.y = ny;
+          moved++;
+        }
+      }
+    }
+  }
+
   public spawnFood(x?: number, y?: number, typeOverride?: FoodTypeDef): void {
     const pos = x !== undefined && y !== undefined ? { x, y } : this.randomArenaPoint(120);
     const t = typeOverride ?? this.pickFoodType();
@@ -320,8 +397,8 @@ export class WormsArenaEngine implements WormWorldView {
     color: string,
     isLootOrb = false
   ): void {
-    // Prevent unbounded boost-trail orb bloat while preserving all defeated-worm loot
-    if (!isLootOrb && this.foods.length > FOOD_TARGET + 650) return;
+    // Prevent unbounded boost-trail orb bloat while preserving defeated-worm loot
+    if (!isLootOrb && this.foods.length > FOOD_TARGET + 250) return;
     const r = isLootOrb
       ? Math.min(34, 15 + Math.sqrt(val) * 5.2)
       : Math.min(20, 9 + Math.sqrt(val) * 3.5);
@@ -383,7 +460,7 @@ export class WormsArenaEngine implements WormWorldView {
     vx = 0,
     vy = 0
   ): void {
-    if (this.particles.length > 260) return;
+    if (this.particles.length > 140) return;
     this.particles.push({
       x,
       y,
@@ -405,7 +482,7 @@ export class WormsArenaEngine implements WormWorldView {
     width: number,
     life: number
   ): void {
-    if (this.speedStreaks.length > 220) return;
+    if (this.speedStreaks.length > 120) return;
     const backSpeed = 160 + Math.random() * 140;
     this.speedStreaks.push({
       x,
@@ -502,29 +579,45 @@ export class WormsArenaEngine implements WormWorldView {
     this.chestTimer = isMenuDemo ? 999 : 16;
     this.chestProgress = 0;
 
-    // Generate 84 rich food cluster hotspots across the massive 2x arena
+    // Generate 48 rich food cluster hotspots (10 dense clusters near spawn + 38 across arena)
     this.foodClusters = [
-      { x: 420, y: -240 },
-      { x: -460, y: 290 },
+      { x: 340, y: -220 },
+      { x: -380, y: 260 },
+      { x: 180, y: 460 },
+      { x: -420, y: -390 },
+      { x: 860, y: 120 },
+      { x: -840, y: -160 },
+      { x: 120, y: -920 },
+      { x: -160, y: 940 },
+      { x: 1350, y: -640 },
+      { x: -1280, y: 720 },
     ];
-    for (let i = 0; i < 82; i++) {
+    for (let i = 0; i < 38; i++) {
       this.foodClusters.push(this.randomArenaPoint(520));
     }
 
-    // Half clustered around delicious hotspots, half evenly scattered across the massive map
-    const clusteredCount = Math.floor(FOOD_TARGET * 0.55);
-    for (let i = 0; i < clusteredCount; i++) {
-      const c = this.foodClusters[i % this.foodClusters.length];
+    // Spawn dense juicy clusters near player start (320 items) + rich clusters across the arena (680 items)
+    const nearSpawnCount = Math.floor(FOOD_TARGET * 0.32);
+    for (let i = 0; i < nearSpawnCount; i++) {
+      const c = this.foodClusters[i % 10];
+      const ang = Math.random() * Math.PI * 2;
+      const dist = Math.sqrt(Math.random()) * 340;
+      this.spawnFood(c.x + Math.cos(ang) * dist, c.y + Math.sin(ang) * dist);
+    }
+    const worldClusterCount = Math.floor(FOOD_TARGET * 0.78);
+    for (let i = nearSpawnCount; i < worldClusterCount; i++) {
+      const c = this.foodClusters[10 + (i % (this.foodClusters.length - 10))];
       const ang = Math.random() * Math.PI * 2;
       const dist = Math.sqrt(Math.random()) * 420;
       this.spawnFood(c.x + Math.cos(ang) * dist, c.y + Math.sin(ang) * dist);
     }
-    for (let i = clusteredCount; i < FOOD_TARGET; i++) this.spawnFood();
+    for (let i = worldClusterCount; i < FOOD_TARGET; i++) this.spawnFood();
 
     for (let i = 0; i < POTION_TARGET; i++) this.spawnPotion();
-    // Spawn 1 Piggy Bank close to start so players experience it early, plus 27 across food clusters
-    this.spawnPiggyBank({ x: 460, y: -220 });
-    for (let i = 1; i < PIGGY_TARGET; i++) this.spawnPiggyBank();
+    // Spawn 2 Piggy Banks near start so players experience them early, plus remaining across food clusters
+    this.spawnPiggyBank({ x: 420, y: -220 });
+    this.spawnPiggyBank({ x: -720, y: 540 });
+    for (let i = 2; i < PIGGY_TARGET; i++) this.spawnPiggyBank();
 
     // Spawn 9 Giant Boss AI Worms + remaining standard roaming bots
     for (let i = 0; i < GIANT_BOSS_SEEDS.length; i++) {
@@ -822,13 +915,38 @@ export class WormsArenaEngine implements WormWorldView {
 
   private update(dt: number): void {
     this.time += dt;
+    this.frameCount++;
+
+    // Keep dense food clusters continuously available around the player with 1,000 total foods
+    if (this.state === 'playing') {
+      this.foodRecycleAccum += dt;
+      if (this.foodRecycleAccum >= 1.2) {
+        this.foodRecycleAccum = 0;
+        this.recycleDistantFood();
+      }
+    }
 
     if (this.player && this.player.alive) {
       let ix = 0;
       let iy = 0;
-      if (this.joy.active && (Math.abs(this.joy.dx) > 4 || Math.abs(this.joy.dy) > 4)) {
-        ix = this.joy.dx;
-        iy = this.joy.dy;
+      if (this.joy.active) {
+        if (this.joy.dragged) {
+          if (this.joy.dx * this.joy.dx + this.joy.dy * this.joy.dy > 9) {
+            // Tethered floating virtual joystick vector (instant 360-degree circles!)
+            ix = this.joy.dx;
+            iy = this.joy.dy;
+          }
+        } else {
+          // Direct finger-following when tapping & holding anywhere on screen
+          const screenPX = this.width * 0.5 + (this.player.x - this.camX) * this.camZoom;
+          const screenPY = this.height * 0.5 + (this.player.y - this.camY) * this.camZoom;
+          const fdx = this.joy.currX - screenPX;
+          const fdy = this.joy.currY - screenPY;
+          if (fdx * fdx + fdy * fdy > 100) {
+            ix = fdx;
+            iy = fdy;
+          }
+        }
       } else {
         if (this.keys['ArrowLeft'] || this.keys['KeyA']) ix -= 1;
         if (this.keys['ArrowRight'] || this.keys['KeyD']) ix += 1;
@@ -841,7 +959,7 @@ export class WormsArenaEngine implements WormWorldView {
       this.player.boosting = this.isAnyBoostActive();
     }
 
-    // Build spatial grids
+    // Build spatial grids (zero-allocation SegmentGridEntry object pooling!)
     this.foodGrid.clear();
     for (let i = 0; i < this.foods.length; i++) {
       const f = this.foods[i];
@@ -849,18 +967,31 @@ export class WormsArenaEngine implements WormWorldView {
     }
 
     this.segGrid.clear();
+    let segPoolIdx = 0;
     for (let i = 0; i < this.worms.length; i++) {
       const w = this.worms[i];
       if (!w.alive) continue;
-      for (let s = 0; s < w.segments.length; s++) {
-        const seg = w.segments[s];
-        this.segGrid.insert(seg.x, seg.y, { x: seg.x, y: seg.y, worm: w, idx: s });
+      const segs = w.segments;
+      for (let s = 0; s < segs.length; s++) {
+        const seg = segs[s];
+        let entry = this.segEntryPool[segPoolIdx];
+        if (!entry) {
+          entry = { x: seg.x, y: seg.y, worm: w, idx: s };
+          this.segEntryPool.push(entry);
+        } else {
+          entry.x = seg.x;
+          entry.y = seg.y;
+          entry.worm = w;
+          entry.idx = s;
+        }
+        segPoolIdx++;
+        this.segGrid.insert(seg.x, seg.y, entry);
       }
     }
 
-    // Update worms
+    // Update worms (AI steering executes staggered every 3rd frame via frameCount)
     for (let i = 0; i < this.worms.length; i++) {
-      this.worms[i].update(dt, this);
+      this.worms[i].update(dt, this, this.frameCount);
     }
 
     // Food eating, magnet attraction & dynamic expressive face
@@ -869,12 +1000,14 @@ export class WormsArenaEngine implements WormWorldView {
       const w = this.worms[wi];
       if (!w.alive) continue;
 
+      const wRad = w.radius;
       const hasMagnet = w.buffs.magnet > 0;
-      const pullRadius = hasMagnet ? w.radius + 210 : w.radius + 32;
-      const eatRadius = w.radius + 14;
-      const nearby = this.foodGrid.query(w.x, w.y, Math.max(pullRadius, 160), this.tmpFoodList);
+      const pullRadius = hasMagnet ? wRad + 210 : wRad + 32;
+      const pullRadiusSq = pullRadius * pullRadius;
+      const eatRadius = wRad + 14;
+      const nearby = this.foodGrid.query(w.x, w.y, Math.max(pullRadius, 150), this.tmpFoodList);
 
-      let nearestDist = 9999;
+      let nearestDistSq = 99999999;
       let nearestFood: FoodItem | null = null;
 
       for (let fi = 0; fi < nearby.length; fi++) {
@@ -882,22 +1015,25 @@ export class WormsArenaEngine implements WormWorldView {
         if (f._eaten) continue;
         const dx = f.x - w.x;
         const dy = f.y - w.y;
-        const d = Math.hypot(dx, dy);
+        const dSq = dx * dx + dy * dy;
 
-        if (d < nearestDist) {
-          nearestDist = d;
+        if (dSq < nearestDistSq) {
+          nearestDistSq = dSq;
           nearestFood = f;
         }
 
-        if (d < pullRadius && d > 1) {
+        const hitRadius =
+          f.type === 'orb' ? f.r * (f.isLootOrb ? 0.9 : 0.65) : f.r * FOOD_VISUAL_SCALE * 0.52;
+        const totalEatR = eatRadius + hitRadius;
+
+        if (dSq < pullRadiusSq && dSq > 1) {
+          const d = Math.sqrt(dSq);
           const pullSpeed = hasMagnet ? 460 : 180;
           f.x -= (dx / d) * pullSpeed * dt;
           f.y -= (dy / d) * pullSpeed * dt;
         }
 
-        const hitRadius =
-          f.type === 'orb' ? f.r * (f.isLootOrb ? 0.9 : 0.65) : f.r * FOOD_VISUAL_SCALE * 0.52;
-        if (d < eatRadius + hitRadius) {
+        if (dSq < totalEatR * totalEatR) {
           f._eaten = true;
           const mult = w.buffs.mult > 0 ? 5 : 1;
           const growthScale = f.type === 'orb' && !f.isLootOrb ? 1 : FOOD_GROWTH_MULTIPLIER;
@@ -936,19 +1072,24 @@ export class WormsArenaEngine implements WormWorldView {
 
       if (nearestFood) {
         w.lookAngle = Math.atan2(nearestFood.y - w.y, nearestFood.x - w.x);
+        const mouthReach = wRad + 95;
         const mouthTarget =
-          nearestDist < w.radius + 95 ? Math.max(0, 1 - (nearestDist - w.radius) / 95) : 0;
+          nearestDistSq < mouthReach * mouthReach
+            ? Math.max(0, 1 - (Math.sqrt(nearestDistSq) - wRad) / 95)
+            : 0;
         w.mouthOpen += (mouthTarget - w.mouthOpen) * Math.min(1, dt * 14);
       } else {
         w.lookAngle = w.angle;
         w.mouthOpen += (0 - w.mouthOpen) * Math.min(1, dt * 10);
       }
 
-      // Potions
+      // Potions (squared distance check)
+      const potHitSq = (wRad + 26) * (wRad + 26);
       for (let pi = this.potions.length - 1; pi >= 0; pi--) {
         const pot = this.potions[pi];
-        const d = Math.hypot(pot.x - w.x, pot.y - w.y);
-        if (d < w.radius + 26) {
+        const dx = pot.x - w.x;
+        const dy = pot.y - w.y;
+        if (dx * dx + dy * dy < potHitSq) {
           w.buffs[pot.pt.id] = pot.pt.duration;
           if (w.isPlayer) {
             this.audio.playPowerup();
@@ -960,8 +1101,8 @@ export class WormsArenaEngine implements WormWorldView {
               20
             );
           }
-          for (let k = 0; k < 14; k++) {
-            this.spawnParticle(pot.x, pot.y, pot.pt.glow, 6, 0.55);
+          for (let k = 0; k < 10; k++) {
+            this.spawnParticle(pot.x, pot.y, pot.pt.glow, 6, 0.5);
           }
           this.potions.splice(pi, 1);
         }
@@ -969,10 +1110,12 @@ export class WormsArenaEngine implements WormWorldView {
 
       // Glowing Piggy Bank Tokens (Player pickup)
       if (w.isPlayer) {
+        const piggyHitSq = (wRad + 34) * (wRad + 34);
         for (let bi = this.piggyBanks.length - 1; bi >= 0; bi--) {
           const pb = this.piggyBanks[bi];
-          const d = Math.hypot(pb.x - w.x, pb.y - w.y);
-          if (d < w.radius + 34) {
+          const dx = pb.x - w.x;
+          const dy = pb.y - w.y;
+          if (dx * dx + dy * dy < piggyHitSq) {
             this.piggyBankActive = true;
             this.piggyBankCoins += pb.bonusCoins;
             this.audio.playCoin();
@@ -984,13 +1127,13 @@ export class WormsArenaEngine implements WormWorldView {
               '#ff85d0',
               21
             );
-            for (let k = 0; k < 18; k++) {
+            for (let k = 0; k < 14; k++) {
               this.spawnParticle(
                 pb.x,
                 pb.y,
                 k % 2 === 0 ? '#ff6ec7' : '#ffd447',
                 7,
-                0.68
+                0.62
               );
             }
             this.piggyBanks.splice(bi, 1);
@@ -1004,7 +1147,7 @@ export class WormsArenaEngine implements WormWorldView {
       this.callbacks.onSaveChange((prev) => ({ ...prev, coins: prev.coins + coinsDelta }));
     }
 
-    // Remove eaten foods in O(1) swap-and-pop & replenish up to FOOD_TARGET (4,200)
+    // Remove eaten foods in O(1) swap-and-pop & replenish up to FOOD_TARGET (1,000) densely around player
     for (let i = this.foods.length - 1; i >= 0; i--) {
       if (this.foods[i]._eaten) {
         const last = this.foods.length - 1;
@@ -1012,7 +1155,14 @@ export class WormsArenaEngine implements WormWorldView {
         this.foods.pop();
       }
     }
-    while (this.foods.length < FOOD_TARGET) this.spawnFood();
+    while (this.foods.length < FOOD_TARGET) {
+      if (this.player && this.player.alive && Math.random() < 0.65) {
+        const p = this.spawnNearPlayerClusterPoint();
+        this.spawnFood(p.x, p.y);
+      } else {
+        this.spawnFood();
+      }
+    }
     while (this.potions.length < POTION_TARGET) this.spawnPotion();
     while (this.piggyBanks.length < PIGGY_TARGET) this.spawnPiggyBank();
 
@@ -1021,7 +1171,8 @@ export class WormsArenaEngine implements WormWorldView {
       const w = this.worms[wi];
       if (!w.alive) continue;
 
-      if (Math.hypot(w.x, w.y) + w.radius * 0.6 >= ARENA_RADIUS) {
+      const maxWallR = ARENA_RADIUS - w.radius * 0.6;
+      if (w.x * w.x + w.y * w.y >= maxWallR * maxWallR) {
         this.killWorm(w, null, 'Crashed into the Danger Barrier');
         continue;
       }
@@ -1128,26 +1279,38 @@ export class WormsArenaEngine implements WormWorldView {
       }
     }
 
-    // Particles, speed streaks & floating texts
+    // Particles, speed streaks & floating texts (O(1) swap-and-pop removal)
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
       p.x += p.vx * dt;
       p.y += p.vy * dt;
       p.life -= dt;
-      if (p.life <= 0) this.particles.splice(i, 1);
+      if (p.life <= 0) {
+        const last = this.particles.length - 1;
+        if (i !== last) this.particles[i] = this.particles[last];
+        this.particles.pop();
+      }
     }
     for (let i = this.speedStreaks.length - 1; i >= 0; i--) {
       const st = this.speedStreaks[i];
       st.x += st.vx * dt;
       st.y += st.vy * dt;
       st.life -= dt;
-      if (st.life <= 0) this.speedStreaks.splice(i, 1);
+      if (st.life <= 0) {
+        const last = this.speedStreaks.length - 1;
+        if (i !== last) this.speedStreaks[i] = this.speedStreaks[last];
+        this.speedStreaks.pop();
+      }
     }
     for (let i = this.floatTexts.length - 1; i >= 0; i--) {
       const ft = this.floatTexts[i];
       ft.y -= 42 * dt;
       ft.life -= dt;
-      if (ft.life <= 0) this.floatTexts.splice(i, 1);
+      if (ft.life <= 0) {
+        const last = this.floatTexts.length - 1;
+        if (i !== last) this.floatTexts[i] = this.floatTexts[last];
+        this.floatTexts.pop();
+      }
     }
 
     // Camera follow & dynamic high-speed zoom-out
@@ -1191,12 +1354,18 @@ export class WormsArenaEngine implements WormWorldView {
 
     const viewHalfW = W / 2 / this.camZoom;
     const viewHalfH = H / 2 / this.camZoom;
+    const camDistFromOrigin = Math.sqrt(this.camX * this.camX + this.camY * this.camY);
+    const maxViewExtent = Math.sqrt(viewHalfW * viewHalfW + viewHalfH * viewHalfH);
+    const nearArenaWall = camDistFromOrigin + maxViewExtent + 80 >= ARENA_RADIUS;
 
     // 1. Vibrant Royal Blue Textured Honeycomb Arena Floor (#16599c to #0f4278)
-    ctx.save();
-    ctx.beginPath();
-    ctx.arc(0, 0, ARENA_RADIUS, 0, Math.PI * 2);
-    ctx.clip();
+    // Skip expensive circular clip when camera is well inside the arena
+    if (nearArenaWall) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(0, 0, ARENA_RADIUS, 0, Math.PI * 2);
+      ctx.clip();
+    }
 
     if (this.hexPattern) {
       ctx.fillStyle = this.hexPattern;
@@ -1208,31 +1377,26 @@ export class WormsArenaEngine implements WormWorldView {
       );
     }
 
-    const arenaGlow = ctx.createRadialGradient(0, 0, 200, 0, 0, ARENA_RADIUS);
-    arenaGlow.addColorStop(0, 'rgba(92, 194, 255, 0.16)');
-    arenaGlow.addColorStop(0.75, 'rgba(15, 66, 120, 0.06)');
-    arenaGlow.addColorStop(1, 'rgba(255, 58, 36, 0.32)');
-    ctx.fillStyle = arenaGlow;
-    ctx.fillRect(this.camX - viewHalfW, this.camY - viewHalfH, viewHalfW * 2, viewHalfH * 2);
-    ctx.restore();
+    if (nearArenaWall) {
+      ctx.restore();
 
-    // 2. Glowing Danger Boundary Wall
-    ctx.save();
-    ctx.strokeStyle = '#ff421c';
-    ctx.lineWidth = 14;
-    ctx.shadowColor = '#ff5722';
-    ctx.shadowBlur = 28;
-    ctx.beginPath();
-    ctx.arc(0, 0, ARENA_RADIUS, 0, Math.PI * 2);
-    ctx.stroke();
+      // 2. Glowing Danger Boundary Wall (multi-pass crisp strokes — ZERO shadowBlur GPU stall!)
+      ctx.beginPath();
+      ctx.arc(0, 0, ARENA_RADIUS, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(255, 87, 34, 0.26)';
+      ctx.lineWidth = 36;
+      ctx.stroke();
 
-    ctx.strokeStyle = '#ffd080';
-    ctx.lineWidth = 3.5;
-    ctx.shadowBlur = 0;
-    ctx.stroke();
-    ctx.restore();
+      ctx.strokeStyle = '#ff421c';
+      ctx.lineWidth = 14;
+      ctx.stroke();
 
-    // 3. Detailed 1.8x Juicy Foods & Extra-Large Glowing Loot Orbs (Spatial Grid Viewport Culling)
+      ctx.strokeStyle = '#ffd080';
+      ctx.lineWidth = 3.5;
+      ctx.stroke();
+    }
+
+    // 3. Pre-Rendered 1.8x Juicy Foods & Cached Glowing Loot Orbs (Spatial Grid Viewport Culling)
     const foodPad = 115;
     const visibleFoods = this.foodGrid.queryRect(
       this.camX - viewHalfW - foodPad,
@@ -1257,65 +1421,17 @@ export class WormsArenaEngine implements WormWorldView {
       if (f.type === 'orb') {
         const r = f.r * pulse;
         const orbCol = f.color || '#ffd447';
-        const isHex = orbCol.startsWith('#') && orbCol.length >= 7;
 
         if (f.isLootOrb) {
-          // Extra-large, radiant multi-layer glow for defeated-worm drops
-          const outerR = r * 2.15;
-          const glowGrad = ctx.createRadialGradient(
-            f.x,
-            f.y + bob,
-            r * 0.2,
-            f.x,
-            f.y + bob,
-            outerR
-          );
-          glowGrad.addColorStop(0, isHex ? `${orbCol}cc` : 'rgba(255,220,90,0.8)');
-          glowGrad.addColorStop(0.5, isHex ? `${orbCol}55` : 'rgba(255,212,71,0.35)');
-          glowGrad.addColorStop(1, 'rgba(0,0,0,0)');
-          ctx.fillStyle = glowGrad;
-          ctx.beginPath();
-          ctx.arc(f.x, f.y + bob, outerR, 0, Math.PI * 2);
-          ctx.fill();
-
-          // Glossy 3D sphere body
-          const bodyGrad = ctx.createRadialGradient(
-            f.x - r * 0.3,
-            f.y + bob - r * 0.3,
-            r * 0.1,
-            f.x,
-            f.y + bob,
-            r
-          );
-          bodyGrad.addColorStop(0, '#ffffff');
-          bodyGrad.addColorStop(0.42, orbCol);
-          bodyGrad.addColorStop(1, shadeColor(orbCol, -45));
-          ctx.fillStyle = bodyGrad;
-          ctx.beginPath();
-          ctx.arc(f.x, f.y + bob, r, 0, Math.PI * 2);
-          ctx.fill();
-
-          // Bright glossy rim & specular highlight
-          ctx.strokeStyle = 'rgba(255,255,255,0.65)';
-          ctx.lineWidth = 1.8;
-          ctx.stroke();
-
-          ctx.fillStyle = 'rgba(255,255,255,0.85)';
-          ctx.beginPath();
-          ctx.ellipse(
-            f.x - r * 0.32,
-            f.y + bob - r * 0.34,
-            r * 0.34,
-            r * 0.2,
-            -0.5,
-            0,
-            Math.PI * 2
-          );
-          ctx.fill();
+          // Pre-rendered radiant 3D loot orb sprite (ZERO per-frame createRadialGradient!)
+          const orbSprite = getLootOrbSprite(this.sprites, orbCol);
+          const drawSz = r * LOOT_ORB_DRAW_SCALE;
+          ctx.drawImage(orbSprite, f.x - drawSz * 0.5, f.y + bob - drawSz * 0.5, drawSz, drawSz);
         } else {
+          const isHex = orbCol.startsWith('#') && orbCol.length >= 7;
           ctx.fillStyle = isHex ? `${orbCol}44` : 'rgba(255,212,71,0.28)';
           ctx.beginPath();
-          ctx.arc(f.x, f.y + bob, r * 1.55, 0, Math.PI * 2);
+          ctx.arc(f.x, f.y + bob, r * 1.5, 0, Math.PI * 2);
           ctx.fill();
           ctx.fillStyle = orbCol;
           ctx.beginPath();
@@ -1330,7 +1446,7 @@ export class WormsArenaEngine implements WormWorldView {
         const sprite = this.sprites[f.type];
         if (sprite) {
           const sz = f.r * 2.35 * FOOD_VISUAL_SCALE * pulse;
-          ctx.drawImage(sprite, f.x - sz / 2, f.y + bob - sz / 2, sz, sz);
+          ctx.drawImage(sprite, f.x - sz * 0.5, f.y + bob - sz * 0.5, sz, sz);
         }
       }
     }
@@ -1356,8 +1472,9 @@ export class WormsArenaEngine implements WormWorldView {
       }
     }
 
-    // 4.5 Glowing Pink & Gold Piggy Bank Tokens
+    // 4.5 Glowing Pink & Gold Piggy Bank Tokens (pre-rendered halo + sprite, ZERO gradients!)
     const piggySprite = this.sprites.piggybank;
+    const piggyHalo = this.sprites.piggy_halo;
     if (piggySprite) {
       for (let i = 0; i < this.piggyBanks.length; i++) {
         const pb = this.piggyBanks[i];
@@ -1369,61 +1486,59 @@ export class WormsArenaEngine implements WormWorldView {
         }
         const bob = Math.sin(this.time * 3.8 + pb.phase) * 4.5;
         const pulse = 1 + Math.sin(this.time * 4.5 + pb.phase) * 0.08;
-        const haloR = 44 * pulse;
 
-        const pg = ctx.createRadialGradient(pb.x, pb.y + bob, 6, pb.x, pb.y + bob, haloR);
-        pg.addColorStop(0, 'rgba(255, 212, 71, 0.72)');
-        pg.addColorStop(0.5, 'rgba(255, 110, 199, 0.42)');
-        pg.addColorStop(1, 'rgba(255, 110, 199, 0)');
-        ctx.fillStyle = pg;
-        ctx.beginPath();
-        ctx.arc(pb.x, pb.y + bob, haloR, 0, Math.PI * 2);
-        ctx.fill();
+        if (piggyHalo) {
+          const haloSz = 92 * pulse;
+          ctx.drawImage(piggyHalo, pb.x - haloSz * 0.5, pb.y + bob - haloSz * 0.5, haloSz, haloSz);
+        }
 
         const sz = 76 * pulse;
-        ctx.drawImage(piggySprite, pb.x - sz / 2, pb.y + bob - sz / 2, sz, sz);
+        ctx.drawImage(piggySprite, pb.x - sz * 0.5, pb.y + bob - sz * 0.5, sz, sz);
       }
     }
 
-    // 5. Golden Treasure Chest & Encirclement Ring
+    // 5. Golden Treasure Chest & Encirclement Ring (pre-rendered halo + sprite)
     if (this.chest) {
       const c = this.chest;
-      const pulse = 1 + Math.sin(c.pulse) * 0.08;
-      const cg = ctx.createRadialGradient(c.x, c.y, 10, c.x, c.y, 82 * pulse);
-      cg.addColorStop(0, 'rgba(255, 225, 90, 0.55)');
-      cg.addColorStop(1, 'rgba(255, 180, 20, 0)');
-      ctx.fillStyle = cg;
-      ctx.beginPath();
-      ctx.arc(c.x, c.y, 82 * pulse, 0, Math.PI * 2);
-      ctx.fill();
+      if (
+        Math.abs(c.x - this.camX) <= viewHalfW + 120 &&
+        Math.abs(c.y - this.camY) <= viewHalfH + 120
+      ) {
+        const pulse = 1 + Math.sin(c.pulse) * 0.08;
+        const chestHalo = this.sprites.chest_halo;
+        if (chestHalo) {
+          const hSz = 166 * pulse;
+          ctx.drawImage(chestHalo, c.x - hSz * 0.5, c.y - hSz * 0.5, hSz, hSz);
+        }
 
-      ctx.save();
-      ctx.strokeStyle = 'rgba(255, 220, 90, 0.5)';
-      ctx.lineWidth = 3;
-      ctx.setLineDash([10, 8]);
-      ctx.beginPath();
-      ctx.arc(c.x, c.y, 70, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.restore();
-
-      if (this.chestProgress > 0.06) {
-        ctx.strokeStyle = '#5bff95';
-        ctx.lineWidth = 6;
-        ctx.lineCap = 'round';
+        ctx.save();
+        ctx.strokeStyle = 'rgba(255, 220, 90, 0.5)';
+        ctx.lineWidth = 3;
+        ctx.setLineDash([10, 8]);
         ctx.beginPath();
-        ctx.arc(c.x, c.y, 70, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * this.chestProgress);
+        ctx.arc(c.x, c.y, 70, 0, Math.PI * 2);
         ctx.stroke();
-      }
+        ctx.restore();
 
-      const chestSprite = this.sprites.chest;
-      if (chestSprite) {
-        ctx.drawImage(chestSprite, c.x - 48 * pulse, c.y - 48 * pulse, 96 * pulse, 96 * pulse);
-      }
+        if (this.chestProgress > 0.06) {
+          ctx.strokeStyle = '#5bff95';
+          ctx.lineWidth = 6;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.arc(c.x, c.y, 70, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * this.chestProgress);
+          ctx.stroke();
+        }
 
-      ctx.font = '900 13px "Plus Jakarta Sans", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillStyle = '#ffe566';
-      ctx.fillText('ENCIRCLE TO OPEN!', c.x, c.y - 54);
+        const chestSprite = this.sprites.chest;
+        if (chestSprite) {
+          ctx.drawImage(chestSprite, c.x - 48 * pulse, c.y - 48 * pulse, 96 * pulse, 96 * pulse);
+        }
+
+        ctx.font = '900 13px "Plus Jakarta Sans", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#ffe566';
+        ctx.fillText('ENCIRCLE TO OPEN!', c.x, c.y - 54);
+      }
     }
 
     // 5.5 Neon Fire & Wind Speed-Streak Trails (behind worms)
@@ -1464,22 +1579,31 @@ export class WormsArenaEngine implements WormWorldView {
       ctx.restore();
     }
 
-    // 6. Worms (bots first, player on top)
+    // 6. Worms (bots first, player on top — all using pre-rendered segment sprites!)
     for (let i = 0; i < this.worms.length; i++) {
       const w = this.worms[i];
-      if (!w.isPlayer) w.draw(ctx, this.camX, this.camY, viewHalfW, viewHalfH, this.time);
+      if (!w.isPlayer) {
+        w.draw(ctx, this.sprites, this.camX, this.camY, viewHalfW, viewHalfH, this.time);
+      }
     }
     if (this.player) {
-      this.player.draw(ctx, this.camX, this.camY, viewHalfW, viewHalfH, this.time);
+      this.player.draw(ctx, this.sprites, this.camX, this.camY, viewHalfW, viewHalfH, this.time);
     }
 
-    // 7. Particles
+    // 7. Particles (cull offscreen particles)
     for (let i = 0; i < this.particles.length; i++) {
       const p = this.particles[i];
-      ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
+      if (
+        Math.abs(p.x - this.camX) > viewHalfW + 30 ||
+        Math.abs(p.y - this.camY) > viewHalfH + 30
+      ) {
+        continue;
+      }
+      const ratio = Math.max(0, p.life / p.maxLife);
+      ctx.globalAlpha = ratio;
       ctx.fillStyle = p.color;
       ctx.beginPath();
-      ctx.arc(p.x, p.y, p.size * (p.life / p.maxLife), 0, Math.PI * 2);
+      ctx.arc(p.x, p.y, p.size * ratio, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.globalAlpha = 1;
@@ -1506,7 +1630,7 @@ export class WormsArenaEngine implements WormWorldView {
       const cx = W / 2;
       const cy = H / 2;
       const maxRad = Math.hypot(cx, cy);
-      const lineCount = 16;
+      const lineCount = 14;
       for (let i = 0; i < lineCount; i++) {
         const ang = (i / lineCount) * Math.PI * 2 + Math.sin(this.time * 5 + i) * 0.04;
         const phase = (this.time * 4.5 + i * 0.37) % 1;
@@ -1523,21 +1647,12 @@ export class WormsArenaEngine implements WormWorldView {
       ctx.restore();
     }
 
-    // 9. Soft Royal Blue Screen Vignette
-    const vig = ctx.createRadialGradient(
-      W / 2,
-      H / 2,
-      Math.min(W, H) * 0.42,
-      W / 2,
-      H / 2,
-      Math.max(W, H) * 0.78
-    );
-    vig.addColorStop(0, 'rgba(0,0,0,0)');
-    vig.addColorStop(1, 'rgba(7, 29, 58, 0.38)');
-    ctx.fillStyle = vig;
-    ctx.fillRect(0, 0, W, H);
+    // 9. Cached Soft Royal Blue Screen Vignette (ZERO per-frame radial gradient!)
+    if (this.vignetteCanvas) {
+      ctx.drawImage(this.vignetteCanvas, 0, 0, W, H);
+    }
 
-    // Directional compass arrow to Golden Treasure Chest
+    // Directional compass arrow to Golden Treasure Chest (pre-rendered sprite, ZERO shadowBlur!)
     if (this.state === 'playing' && this.chest && this.player && this.player.alive) {
       const dx = this.chest.x - this.camX;
       const dy = this.chest.y - this.camY;
@@ -1547,27 +1662,20 @@ export class WormsArenaEngine implements WormWorldView {
         const rad = Math.min(W, H) * 0.36;
         const ax = W / 2 + Math.cos(ang) * rad;
         const ay = H / 2 + Math.sin(ang) * rad;
-        ctx.save();
-        ctx.translate(ax, ay);
-        ctx.rotate(ang);
-        ctx.fillStyle = '#ffd447';
-        ctx.shadowColor = '#ffaa00';
-        ctx.shadowBlur = 10;
-        ctx.beginPath();
-        ctx.moveTo(16, 0);
-        ctx.lineTo(-10, -10);
-        ctx.lineTo(-5, 0);
-        ctx.lineTo(-10, 10);
-        ctx.closePath();
-        ctx.fill();
-        ctx.restore();
+        const arrowSprite = this.sprites.compass_arrow;
+        if (arrowSprite) {
+          ctx.save();
+          ctx.translate(ax, ay);
+          ctx.rotate(ang);
+          ctx.drawImage(arrowSprite, -32, -32, 64, 64);
+          ctx.restore();
+        }
       }
     }
 
-    // Floating Virtual Joystick visual
+    // Floating Virtual Joystick visual (pre-rendered thumb knob sprite!)
     if (this.state === 'playing' && this.joy.active) {
       const j = this.joy;
-      ctx.save();
       ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.32)';
       ctx.lineWidth = 2.5;
@@ -1577,19 +1685,15 @@ export class WormsArenaEngine implements WormWorldView {
       ctx.stroke();
 
       const maxR = 46;
-      const dist = Math.hypot(j.dx, j.dy);
+      const dist = Math.sqrt(j.dx * j.dx + j.dy * j.dy);
       const scale = dist > maxR ? maxR / dist : 1;
       const kx = j.startX + j.dx * scale;
       const ky = j.startY + j.dy * scale;
 
-      const kg = ctx.createRadialGradient(kx - 5, ky - 5, 3, kx, ky, 24);
-      kg.addColorStop(0, '#ffffff');
-      kg.addColorStop(1, '#56c8ff');
-      ctx.fillStyle = kg;
-      ctx.beginPath();
-      ctx.arc(kx, ky, 24, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+      const knobSprite = this.sprites.joy_knob;
+      if (knobSprite) {
+        ctx.drawImage(knobSprite, kx - 32, ky - 32, 64, 64);
+      }
     }
   }
 
@@ -1701,8 +1805,7 @@ export class WormsArenaEngine implements WormWorldView {
   }
 
   private renderMinimap(sorted: Worm[], player: Worm): void {
-    if (!this.minimapCanvas) return;
-    const mCtx = this.minimapCanvas.getContext('2d');
+    const mCtx = this.minimapCtx;
     if (!mCtx) return;
 
     const size = 128;
@@ -1812,43 +1915,40 @@ export class WormsArenaEngine implements WormWorldView {
   }
 
   private renderPreviewWorm(): void {
-    if (!this.previewCanvas) return;
-    const pCtx = this.previewCanvas.getContext('2d');
+    const pCtx = this.previewCtx;
     if (!pCtx) return;
 
     pCtx.clearRect(0, 0, 300, 124);
     const save = this.callbacks.getSave();
     const skin = getSkin(save.skin);
     const acc = getAcc(save.acc);
-    const temp = new Worm({
-      id: 'preview',
-      name: '',
-      isPlayer: false,
-      skinId: skin.id,
-      accId: acc.id,
-      x: 225,
-      y: 62,
-      angle: 0,
-      mass: 38,
-    });
+
+    if (!this.previewWorm) {
+      this.previewWorm = new Worm({
+        id: 'preview',
+        name: '',
+        isPlayer: false,
+        skinId: skin.id,
+        accId: acc.id,
+        x: 225,
+        y: 62,
+        angle: 0,
+        mass: 38,
+      });
+    } else {
+      this.previewWorm.skin = skin;
+      this.previewWorm.acc = acc;
+    }
+    const temp = this.previewWorm;
 
     for (let i = 9; i >= 0; i--) {
       const sx = 225 - i * 18;
       const sy = 62 + Math.sin(this.time * 4 + i * 0.55) * 11;
       const sr = 20 * (i > 7 ? 0.78 : 1);
       const col = temp.getSegmentColor(i);
-      const grad = pCtx.createRadialGradient(sx - 6, sy - 6, 2, sx, sy, sr);
-      grad.addColorStop(0, shadeColor(col, 55));
-      grad.addColorStop(0.6, col);
-      grad.addColorStop(1, shadeColor(col, -60));
-      pCtx.fillStyle = grad;
-      pCtx.beginPath();
-      pCtx.arc(sx, sy, sr, 0, Math.PI * 2);
-      pCtx.fill();
-      pCtx.fillStyle = 'rgba(255,255,255,0.35)';
-      pCtx.beginPath();
-      pCtx.ellipse(sx - 6, sy - 7, 6, 3, -0.5, 0, Math.PI * 2);
-      pCtx.fill();
+      const segSprite = getSegmentSprite(this.sprites, col);
+      const drawSz = sr * SEG_DRAW_SCALE;
+      pCtx.drawImage(segSprite, sx - drawSz * 0.5, sy - drawSz * 0.5, drawSz, drawSz);
     }
 
     temp.x = 225;
@@ -1869,7 +1969,7 @@ export class WormsArenaEngine implements WormWorldView {
 
       if (this.state === 'playing') {
         this.hudAccum += dt;
-        if (this.hudAccum >= 0.12) {
+        if (this.hudAccum >= 0.14) {
           this.hudAccum = 0;
           this.emitHudSnapshot();
         }
@@ -1882,15 +1982,42 @@ export class WormsArenaEngine implements WormWorldView {
     this.rafId = requestAnimationFrame(tick);
   }
 
+  private rebuildVignetteCanvas(): void {
+    const c = this.vignetteCanvas ?? document.createElement('canvas');
+    // Render vignette at 1/2 resolution for crisp yet ultra-fast full-screen blit
+    const vw = Math.max(2, Math.round(this.width * 0.5));
+    const vh = Math.max(2, Math.round(this.height * 0.5));
+    c.width = vw;
+    c.height = vh;
+    const vg = c.getContext('2d');
+    if (vg) {
+      const grad = vg.createRadialGradient(
+        vw / 2,
+        vh / 2,
+        Math.min(vw, vh) * 0.42,
+        vw / 2,
+        vh / 2,
+        Math.max(vw, vh) * 0.78
+      );
+      grad.addColorStop(0, 'rgba(0,0,0,0)');
+      grad.addColorStop(1, 'rgba(7, 29, 58, 0.38)');
+      vg.fillStyle = grad;
+      vg.fillRect(0, 0, vw, vh);
+    }
+    this.vignetteCanvas = c;
+  }
+
   // Event Handlers
   private handleResize = (): void => {
-    this.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    // Cap DevicePixelRatio to max 1.25 so high-DPI Android WebView GPUs stay locked at 60 FPS
+    this.dpr = Math.min(window.devicePixelRatio || 1, 1.25);
     const vp = window.visualViewport;
     this.width = Math.round(vp ? vp.width : window.innerWidth);
     this.height = Math.round(vp ? vp.height : window.innerHeight);
     this.canvas.width = Math.floor(this.width * this.dpr);
     this.canvas.height = Math.floor(this.height * this.dpr);
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    this.rebuildVignetteCanvas();
   };
 
   private handlePreventGesture = (e: Event): void => {
@@ -1902,12 +2029,29 @@ export class WormsArenaEngine implements WormWorldView {
     if (this.state !== 'playing') return;
     if (e.cancelable) e.preventDefault();
     const now = performance.now();
+    this.lastTouchTime = now;
+
+    // Guard against any stale touch ID left over from a dropped Android WebView touchcancel
+    if (this.joy.active && this.joy.id !== null) {
+      let stillDown = false;
+      for (let k = 0; k < e.touches.length; k++) {
+        if (e.touches[k].identifier === this.joy.id) {
+          stillDown = true;
+          break;
+        }
+      }
+      if (!stillDown) {
+        this.joy.active = false;
+        this.joy.id = null;
+        this.joy.dragged = false;
+      }
+    }
 
     for (let i = 0; i < e.changedTouches.length; i++) {
       const t = e.changedTouches[i];
 
       // Double-tap and hold anywhere on the playfield triggers rocket boost!
-      const isDoubleTap = now - this.lastTapTime <= 340;
+      const isDoubleTap = now - this.lastTapTime <= 320;
       this.lastTapTime = now;
 
       if (isDoubleTap && this.doubleTapBoostId === null) {
@@ -1915,43 +2059,104 @@ export class WormsArenaEngine implements WormWorldView {
         this.callbacks.onBoostStateChange(this.isAnyBoostActive());
       }
 
-      // Single-finger steering works on left 75% (or anywhere if double-tap boosting)
-      if (!this.joy.active && (t.clientX < this.width * 0.75 || isDoubleTap)) {
+      // Allow smooth 360-degree steering from ANYWHERE on the playfield canvas (no dead zones!)
+      if (!this.joy.active) {
         this.joy.active = true;
         this.joy.id = t.identifier;
         this.joy.startX = t.clientX;
         this.joy.startY = t.clientY;
+        this.joy.currX = t.clientX;
+        this.joy.currY = t.clientY;
         this.joy.dx = 0;
         this.joy.dy = 0;
+        this.joy.dragged = false;
+
+        // Immediately turn toward finger on touchstart (direct finger-following)
+        if (this.player && this.player.alive) {
+          const screenPX = this.width * 0.5 + (this.player.x - this.camX) * this.camZoom;
+          const screenPY = this.height * 0.5 + (this.player.y - this.camY) * this.camZoom;
+          const fdx = t.clientX - screenPX;
+          const fdy = t.clientY - screenPY;
+          if (fdx * fdx + fdy * fdy > 100) {
+            this.player.targetAngle = Math.atan2(fdy, fdx);
+          }
+        }
       }
     }
   };
 
   private handleTouchMove = (e: TouchEvent): void => {
     if (this.state !== 'playing') return;
-    if (e.cancelable) e.preventDefault();
     if (!this.joy.active) return;
+    this.lastTouchTime = performance.now();
+
     for (let i = 0; i < e.changedTouches.length; i++) {
       const t = e.changedTouches[i];
       if (t.identifier === this.joy.id) {
-        this.joy.dx = t.clientX - this.joy.startX;
-        this.joy.dy = t.clientY - this.joy.startY;
+        if (e.cancelable) e.preventDefault();
+        this.joy.currX = t.clientX;
+        this.joy.currY = t.clientY;
+
+        let dx = t.clientX - this.joy.startX;
+        let dy = t.clientY - this.joy.startY;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+
+        if (dist >= 5) {
+          this.joy.dragged = true;
+          // Tethered floating joystick: anchor follows finger smoothly at 48px so circling turns 360° instantly!
+          const maxR = 48;
+          if (dist > maxR) {
+            const pull = (dist - maxR) / dist;
+            this.joy.startX += dx * pull;
+            this.joy.startY += dy * pull;
+            dx = t.clientX - this.joy.startX;
+            dy = t.clientY - this.joy.startY;
+          }
+          this.joy.dx = dx;
+          this.joy.dy = dy;
+
+          if (this.player && this.player.alive) {
+            this.player.targetAngle = Math.atan2(dy, dx);
+          }
+        }
       }
     }
   };
 
   private handleTouchEnd = (e: TouchEvent): void => {
     let boostChanged = false;
+    let handledSteeringTouch = false;
+
     for (let i = 0; i < e.changedTouches.length; i++) {
       const id = e.changedTouches[i].identifier;
       if (id === this.joy.id) {
         this.joy.active = false;
         this.joy.id = null;
+        this.joy.dragged = false;
+        handledSteeringTouch = true;
       }
       if (id === this.doubleTapBoostId) {
         this.doubleTapBoostId = null;
         boostChanged = true;
+        handledSteeringTouch = true;
       }
+    }
+
+    // Safety net: if all fingers are lifted, ensure no phantom touch ID remains stuck
+    if (e.touches.length === 0) {
+      if (this.joy.active) {
+        this.joy.active = false;
+        this.joy.id = null;
+        this.joy.dragged = false;
+      }
+      if (this.doubleTapBoostId !== null) {
+        this.doubleTapBoostId = null;
+        boostChanged = true;
+      }
+    }
+
+    if (handledSteeringTouch && this.state === 'playing' && e.cancelable) {
+      e.preventDefault();
     }
     if (boostChanged) {
       this.callbacks.onBoostStateChange(this.isAnyBoostActive());
@@ -1959,6 +2164,7 @@ export class WormsArenaEngine implements WormWorldView {
   };
 
   private handleMouseMove = (e: MouseEvent): void => {
+    if (performance.now() - this.lastTouchTime < 600) return;
     if (this.state !== 'playing' || this.joy.active || !this.player) return;
     const dx = e.clientX - this.width / 2;
     const dy = e.clientY - this.height / 2;
@@ -1968,6 +2174,7 @@ export class WormsArenaEngine implements WormWorldView {
   };
 
   private handleMouseDown = (): void => {
+    if (performance.now() - this.lastTouchTime < 600) return;
     this.audio.unlock();
     if (this.state !== 'playing') return;
     this.mouseDown = true;
@@ -2005,9 +2212,9 @@ export class WormsArenaEngine implements WormWorldView {
     this.canvas.addEventListener('gesturestart', this.handlePreventGesture, { passive: false });
     this.canvas.addEventListener('gesturechange', this.handlePreventGesture, { passive: false });
     this.canvas.addEventListener('touchstart', this.handleTouchStart, { passive: false });
-    this.canvas.addEventListener('touchmove', this.handleTouchMove, { passive: false });
-    this.canvas.addEventListener('touchend', this.handleTouchEnd, { passive: true });
-    this.canvas.addEventListener('touchcancel', this.handleTouchEnd, { passive: true });
+    window.addEventListener('touchmove', this.handleTouchMove, { passive: false });
+    window.addEventListener('touchend', this.handleTouchEnd, { passive: false });
+    window.addEventListener('touchcancel', this.handleTouchEnd, { passive: false });
     this.canvas.addEventListener('mousemove', this.handleMouseMove);
     this.canvas.addEventListener('mousedown', this.handleMouseDown);
     window.addEventListener('mouseup', this.handleMouseUp);
@@ -2023,9 +2230,9 @@ export class WormsArenaEngine implements WormWorldView {
     this.canvas.removeEventListener('gesturestart', this.handlePreventGesture);
     this.canvas.removeEventListener('gesturechange', this.handlePreventGesture);
     this.canvas.removeEventListener('touchstart', this.handleTouchStart);
-    this.canvas.removeEventListener('touchmove', this.handleTouchMove);
-    this.canvas.removeEventListener('touchend', this.handleTouchEnd);
-    this.canvas.removeEventListener('touchcancel', this.handleTouchEnd);
+    window.removeEventListener('touchmove', this.handleTouchMove);
+    window.removeEventListener('touchend', this.handleTouchEnd);
+    window.removeEventListener('touchcancel', this.handleTouchEnd);
     this.canvas.removeEventListener('mousemove', this.handleMouseMove);
     this.canvas.removeEventListener('mousedown', this.handleMouseDown);
     window.removeEventListener('mouseup', this.handleMouseUp);

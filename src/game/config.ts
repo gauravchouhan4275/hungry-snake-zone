@@ -8,12 +8,12 @@ import type {
 } from './types';
 
 export const ARENA_RADIUS = 13000;
-export const BOT_COUNT = 54;
+export const BOT_COUNT = 24;
 export const TOTAL_ARENA_PLAYERS = 132;
-export const FOOD_TARGET = 4200;
+export const FOOD_TARGET = 1000;
 export const FOOD_GROWTH_MULTIPLIER = 1.6;
-export const POTION_TARGET = 46;
-export const PIGGY_TARGET = 28;
+export const POTION_TARGET = 28;
+export const PIGGY_TARGET = 18;
 export const CHEST_INTERVAL = 45; // seconds
 export const FOOD_VISUAL_SCALE = 1.8;
 

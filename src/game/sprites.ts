@@ -1,6 +1,16 @@
-import { POTION_TYPES } from './config';
+import { POTION_TYPES, SKINS, shadeColor } from './config';
 
 export type SpriteMap = Record<string, HTMLCanvasElement>;
+
+export const SEG_SPRITE_SIZE = 96;
+export const SEG_SPRITE_RADIUS = 34;
+export const SEG_DRAW_SCALE = SEG_SPRITE_SIZE / SEG_SPRITE_RADIUS;
+
+export const LOOT_ORB_SPRITE_SIZE = 128;
+export const LOOT_ORB_SPRITE_RADIUS = 26;
+export const LOOT_ORB_DRAW_SCALE = LOOT_ORB_SPRITE_SIZE / LOOT_ORB_SPRITE_RADIUS;
+
+export const FRENZY_SEG_BUCKETS = 12;
 
 function drawRoundRect(
   g: CanvasRenderingContext2D,
@@ -620,7 +630,235 @@ export function buildAllSprites(): SpriteMap {
     FOOD_SPRITE_SCALE
   );
 
+  // Pre-rendered Piggy Bank radiant pink-gold halo (eliminates per-frame createRadialGradient)
+  cache.piggy_halo = makeSprite(128, (g) => {
+    const pg = g.createRadialGradient(0, 0, 8, 0, 0, 62);
+    pg.addColorStop(0, 'rgba(255, 212, 71, 0.72)');
+    pg.addColorStop(0.5, 'rgba(255, 110, 199, 0.42)');
+    pg.addColorStop(1, 'rgba(255, 110, 199, 0)');
+    g.fillStyle = pg;
+    g.beginPath();
+    g.arc(0, 0, 62, 0, Math.PI * 2);
+    g.fill();
+  });
+
+  // Pre-rendered Golden Treasure Chest radiant halo
+  cache.chest_halo = makeSprite(164, (g) => {
+    const cg = g.createRadialGradient(0, 0, 10, 0, 0, 80);
+    cg.addColorStop(0, 'rgba(255, 225, 90, 0.58)');
+    cg.addColorStop(1, 'rgba(255, 180, 20, 0)');
+    g.fillStyle = cg;
+    g.beginPath();
+    g.arc(0, 0, 80, 0, Math.PI * 2);
+    g.fill();
+  });
+
+  // Pre-rendered #1 Arena King Glowing Crown (bakes radial aura + shadowBlur at startup)
+  cache.leader_crown = makeSprite(140, (g) => {
+    const cw = 64;
+    const ch = 44;
+    g.translate(0, 24);
+
+    // Radiant golden aura behind #1 crown
+    const aura = g.createRadialGradient(0, -ch * 0.4, 3, 0, -ch * 0.4, cw * 0.92);
+    aura.addColorStop(0, 'rgba(255, 232, 117, 0.72)');
+    aura.addColorStop(0.55, 'rgba(255, 190, 30, 0.28)');
+    aura.addColorStop(1, 'rgba(255, 180, 0, 0)');
+    g.fillStyle = aura;
+    g.beginPath();
+    g.arc(0, -ch * 0.4, cw * 0.92, 0, Math.PI * 2);
+    g.fill();
+
+    // Glowing golden crown silhouette
+    g.shadowColor = '#ffd447';
+    g.shadowBlur = 16;
+    const cg = g.createLinearGradient(-cw / 2, -ch, cw / 2, 2);
+    cg.addColorStop(0, '#fff7b2');
+    cg.addColorStop(0.5, '#ffd447');
+    cg.addColorStop(1, '#e08600');
+    g.fillStyle = cg;
+    g.beginPath();
+    g.moveTo(-cw * 0.46, 0);
+    g.lineTo(-cw * 0.54, -ch * 0.82);
+    g.lineTo(-cw * 0.22, -ch * 0.38);
+    g.lineTo(0, -ch * 1.05);
+    g.lineTo(cw * 0.22, -ch * 0.38);
+    g.lineTo(cw * 0.54, -ch * 0.82);
+    g.lineTo(cw * 0.46, 0);
+    g.closePath();
+    g.fill();
+
+    g.shadowBlur = 0;
+    g.strokeStyle = '#8c4b00';
+    g.lineWidth = 2.2;
+    g.stroke();
+
+    // Crown jewels (Ruby center, Sapphire & Emerald sides)
+    const jr = 4.6;
+    g.fillStyle = '#ff2a55';
+    g.beginPath();
+    g.arc(0, -ch * 0.3, jr * 1.15, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = '#38e8ff';
+    g.beginPath();
+    g.arc(-cw * 0.26, -ch * 0.24, jr * 0.85, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = '#4cff7a';
+    g.beginPath();
+    g.arc(cw * 0.26, -ch * 0.24, jr * 0.85, 0, Math.PI * 2);
+    g.fill();
+
+    // Shimmering crown tip pearls
+    g.fillStyle = '#ffffff';
+    [
+      [-cw * 0.54, -ch * 0.84],
+      [0, -ch * 1.07],
+      [cw * 0.54, -ch * 0.84],
+    ].forEach(([px, py]) => {
+      g.beginPath();
+      g.arc(px, py, jr * 0.72, 0, Math.PI * 2);
+      g.fill();
+    });
+  });
+
+  // Pre-rendered Directional Compass Arrow to Golden Treasure Chest
+  cache.compass_arrow = makeSprite(64, (g) => {
+    g.fillStyle = '#ffd447';
+    g.shadowColor = '#ffaa00';
+    g.shadowBlur = 10;
+    g.beginPath();
+    g.moveTo(16, 0);
+    g.lineTo(-10, -10);
+    g.lineTo(-5, 0);
+    g.lineTo(-10, 10);
+    g.closePath();
+    g.fill();
+  });
+
+  // Pre-rendered Glossy Virtual Joystick Thumb Knob
+  cache.joy_knob = makeSprite(64, (g) => {
+    const kg = g.createRadialGradient(-5, -5, 3, 0, 0, 24);
+    kg.addColorStop(0, '#ffffff');
+    kg.addColorStop(1, '#56c8ff');
+    g.fillStyle = kg;
+    g.beginPath();
+    g.arc(0, 0, 24, 0, Math.PI * 2);
+    g.fill();
+  });
+
+  // Pre-render all unique 3D glossy worm body segment sprites & loot orb sprites at startup!
+  const uniqueColors = new Set<string>(['#ffd447']);
+  for (let i = 0; i < SKINS.length; i++) {
+    const cols = SKINS[i].colors;
+    for (let c = 0; c < cols.length; c++) {
+      uniqueColors.add(cols[c]);
+    }
+  }
+
+  uniqueColors.forEach((col) => {
+    cache['seg_' + col] = buildWormSegmentSprite(col, false);
+    cache['orb_' + col] = buildLootOrbSprite(col);
+  });
+
+  // Pre-render 12 rainbow Frenzy segment sprites (zero per-frame radial gradients during Frenzy!)
+  for (let b = 0; b < FRENZY_SEG_BUCKETS; b++) {
+    const hue = Math.round((b / FRENZY_SEG_BUCKETS) * 360);
+    cache['seg_frenzy_' + b] = buildWormSegmentSprite(`hsl(${hue}, 95%, 58%)`, true);
+  }
+
   return cache;
+}
+
+export function buildWormSegmentSprite(baseColor: string, isFrenzy = false): HTMLCanvasElement {
+  return makeSprite(SEG_SPRITE_SIZE, (g) => {
+    const sr = SEG_SPRITE_RADIUS;
+
+    // Baked drop shadow beneath body segment
+    g.fillStyle = 'rgba(0, 0, 0, 0.28)';
+    g.beginPath();
+    g.arc(2.5, 4.8, sr * 1.02, 0, Math.PI * 2);
+    g.fill();
+
+    // Baked 3D Glossy Sphere Radial Gradient
+    const grad = g.createRadialGradient(-sr * 0.34, -sr * 0.34, sr * 0.1, 0, 0, sr);
+    if (isFrenzy) {
+      grad.addColorStop(0, '#ffffff');
+      grad.addColorStop(0.45, baseColor);
+      grad.addColorStop(1, 'rgba(30, 10, 45, 0.85)');
+    } else {
+      grad.addColorStop(0, shadeColor(baseColor, 55));
+      grad.addColorStop(0.55, baseColor);
+      grad.addColorStop(1, shadeColor(baseColor, -65));
+    }
+    g.fillStyle = grad;
+    g.beginPath();
+    g.arc(0, 0, sr, 0, Math.PI * 2);
+    g.fill();
+
+    // Baked specular glossy highlight
+    g.fillStyle = 'rgba(255, 255, 255, 0.36)';
+    g.beginPath();
+    g.ellipse(-sr * 0.3, -sr * 0.32, sr * 0.32, sr * 0.18, -0.5, 0, Math.PI * 2);
+    g.fill();
+  });
+}
+
+export function buildLootOrbSprite(orbCol: string): HTMLCanvasElement {
+  const isHex = orbCol.startsWith('#') && orbCol.length >= 7;
+  return makeSprite(LOOT_ORB_SPRITE_SIZE, (g) => {
+    const r = LOOT_ORB_SPRITE_RADIUS;
+    const outerR = r * 2.15;
+
+    // Baked radiant outer glow
+    const glowGrad = g.createRadialGradient(0, 0, r * 0.2, 0, 0, outerR);
+    glowGrad.addColorStop(0, isHex ? `${orbCol}cc` : 'rgba(255,220,90,0.8)');
+    glowGrad.addColorStop(0.5, isHex ? `${orbCol}55` : 'rgba(255,212,71,0.35)');
+    glowGrad.addColorStop(1, 'rgba(0,0,0,0)');
+    g.fillStyle = glowGrad;
+    g.beginPath();
+    g.arc(0, 0, outerR, 0, Math.PI * 2);
+    g.fill();
+
+    // Baked glossy 3D sphere body
+    const bodyGrad = g.createRadialGradient(-r * 0.3, -r * 0.3, r * 0.1, 0, 0, r);
+    bodyGrad.addColorStop(0, '#ffffff');
+    bodyGrad.addColorStop(0.42, orbCol);
+    bodyGrad.addColorStop(1, shadeColor(orbCol, -45));
+    g.fillStyle = bodyGrad;
+    g.beginPath();
+    g.arc(0, 0, r, 0, Math.PI * 2);
+    g.fill();
+
+    // Bright glossy rim & specular highlight
+    g.strokeStyle = 'rgba(255,255,255,0.65)';
+    g.lineWidth = 1.8;
+    g.stroke();
+
+    g.fillStyle = 'rgba(255,255,255,0.85)';
+    g.beginPath();
+    g.ellipse(-r * 0.32, -r * 0.34, r * 0.34, r * 0.2, -0.5, 0, Math.PI * 2);
+    g.fill();
+  });
+}
+
+export function getSegmentSprite(sprites: SpriteMap, color: string): HTMLCanvasElement {
+  const key = 'seg_' + color;
+  let sp = sprites[key];
+  if (!sp) {
+    sp = buildWormSegmentSprite(color, false);
+    sprites[key] = sp;
+  }
+  return sp;
+}
+
+export function getLootOrbSprite(sprites: SpriteMap, color: string): HTMLCanvasElement {
+  const key = 'orb_' + color;
+  let sp = sprites[key];
+  if (!sp) {
+    sp = buildLootOrbSprite(color);
+    sprites[key] = sp;
+  }
+  return sp;
 }
 
 export function createHexPattern(ctx: CanvasRenderingContext2D): CanvasPattern | null {
