@@ -1,0 +1,19 @@
+{
+  "name": "Hungry Snake Zone - Gaurav Studios",
+  "short_name": "Hungry Snake",
+  "description": "Flagship Royal Blue arcade snake battle game by Gaurav Studios with skins, missions, power-up dock, treasure chests, and massive arena battles.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "fullscreen",
+  "orientation": "portrait",
+  "background_color": "#0b3159",
+  "theme_color": "#0b3159",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
