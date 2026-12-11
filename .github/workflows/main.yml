@@ -24,15 +24,22 @@ jobs:
           printf '{\n  "appId": "com.gauravapps.hungrysnakezone",\n  "appName": "Hungry Snake Zone",\n  "webDir": "dist"\n}\n' > capacitor.config.json
           npx cap add android
 
-      - name: Configure Portrait, App Icon & AdMob IDs
+      - name: Configure Custom 3D App Icon, Portrait & AdMob IDs
         run: |
-          mkdir -p android/app/src/main/res/mipmap-xxxhdpi
-          cp file_*.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png || true
-          cp file_*.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png || true
+          # Remove default adaptive XML icons so our custom 3D Snake PNG shows cleanly everywhere
+          rm -rf android/app/src/main/res/mipmap-anydpi-v26
+          for dir in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+            mkdir -p android/app/src/main/res/mipmap-$dir
+            rm -f android/app/src/main/res/mipmap-$dir/ic_launcher*
+            cp file_*.png android/app/src/main/res/mipmap-$dir/ic_launcher.png
+            cp file_*.png android/app/src/main/res/mipmap-$dir/ic_launcher_round.png
+          done
 
+          # Lock Portrait Orientation & Add AdMob App ID
           sed -i 's/android:name=".MainActivity"/android:name=".MainActivity" android:screenOrientation="portrait"/g' android/app/src/main/AndroidManifest.xml
           sed -i 's/<\/application>/<meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="ca-app-pub-9097815051260752~5273901496"\/><\/application>/g' android/app/src/main/AndroidManifest.xml
 
+          # Inject AdMob Banner & Rewarded Bridge
           cat << 'EOF' >> dist/index.html
           <script type="module">
             import { AdMob, BannerAdSize, BannerAdPosition } from '@capacitor-community/admob';
@@ -74,4 +81,3 @@ jobs:
           path: |
             android/app/build/outputs/bundle/release/*.aab
             android/app/build/outputs/apk/release/*.apk
-            
