@@ -20,22 +20,19 @@ jobs:
 
       - name: Setup Capacitor Android & AdMob
         run: |
-          npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor-community/admob --legacy-peer-deps
-          npx cap init "Hungry Snake Zone" "com.gauravapps.hungrysnakezone" --web-dir dist
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor-community/admob@6 --legacy-peer-deps
+          printf '{\n  "appId": "com.gauravapps.hungrysnakezone",\n  "appName": "Hungry Snake Zone",\n  "webDir": "dist"\n}\n' > capacitor.config.json
           npx cap add android
 
       - name: Configure Portrait, App Icon & AdMob IDs
         run: |
-          # Set App Icon
           mkdir -p android/app/src/main/res/mipmap-xxxhdpi
           cp file_*.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png || true
           cp file_*.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png || true
 
-          # Lock Portrait Orientation & Add AdMob App ID in AndroidManifest.xml
           sed -i 's/android:name=".MainActivity"/android:name=".MainActivity" android:screenOrientation="portrait"/g' android/app/src/main/AndroidManifest.xml
           sed -i 's/<\/application>/<meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="ca-app-pub-9097815051260752~5273901496"\/><\/application>/g' android/app/src/main/AndroidManifest.xml
 
-          # Inject AdMob Banner & Rewarded Bridge into index.html
           cat << 'EOF' >> dist/index.html
           <script type="module">
             import { AdMob, BannerAdSize, BannerAdPosition } from '@capacitor-community/admob';
@@ -77,3 +74,4 @@ jobs:
           path: |
             android/app/build/outputs/bundle/release/*.aab
             android/app/build/outputs/apk/release/*.apk
+            
