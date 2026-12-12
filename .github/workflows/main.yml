@@ -24,9 +24,11 @@ jobs:
           printf '{\n  "appId": "com.gauravapps.hungrysnakezone",\n  "appName": "Hungry Snake Zone",\n  "webDir": "dist"\n}\n' > capacitor.config.json
           npx cap add android
 
-      - name: Configure Custom 3D App Icon, Portrait & AdMob IDs
+      - name: Force minSdkVersion 24, Custom Icon, Portrait & AdMob
         run: |
-          # Remove default adaptive XML icons so our custom 3D Snake PNG shows cleanly everywhere
+          find android -name "*.gradle" -exec sed -i 's/minSdkVersion.*/minSdkVersion = 24/g' {} +
+          sed -i 's/defaultConfig {/defaultConfig {\n        minSdk 24/g' android/app/build.gradle
+
           rm -rf android/app/src/main/res/mipmap-anydpi-v26
           for dir in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
             mkdir -p android/app/src/main/res/mipmap-$dir
@@ -35,11 +37,9 @@ jobs:
             cp file_*.png android/app/src/main/res/mipmap-$dir/ic_launcher_round.png
           done
 
-          # Lock Portrait Orientation & Add AdMob App ID
           sed -i 's/android:name=".MainActivity"/android:name=".MainActivity" android:screenOrientation="portrait"/g' android/app/src/main/AndroidManifest.xml
           sed -i 's/<\/application>/<meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="ca-app-pub-9097815051260752~5273901496"\/><\/application>/g' android/app/src/main/AndroidManifest.xml
 
-          # Inject AdMob Banner & Rewarded Bridge
           cat << 'EOF' >> dist/index.html
           <script type="module">
             import { AdMob, BannerAdSize, BannerAdPosition } from '@capacitor-community/admob';
@@ -64,20 +64,20 @@ jobs:
           EOF
           npx cap copy android
 
-      - name: Generate Keystore & Build Signed AAB + APK
+      - name: Generate Keystore & Build Signed AAB
         run: |
           cd android
           keytool -genkey -v -keystore release.keystore -alias snakekey -keyalg RSA -keysize 2048 -validity 10000 -storepass gaurav123 -keypass gaurav123 -dname "CN=Gaurav Chauhan, OU=Games, O=GauravApps, L=Jodhpur, ST=Rajasthan, C=IN"
-          ./gradlew bundleRelease assembleRelease \
+          ./gradlew bundleRelease \
             -Pandroid.injected.signing.store.file=$PWD/release.keystore \
             -Pandroid.injected.signing.store.password=gaurav123 \
             -Pandroid.injected.signing.key.alias=snakekey \
             -Pandroid.injected.signing.key.password=gaurav123
+          cp app/build/outputs/bundle/release/app-release.aab app/build/outputs/bundle/release/Hungry-Snake-Zone-SDK24.aab
 
-      - name: Upload Play Store AAB & Test APK
+      - name: Upload Play Store AAB
         uses: actions/upload-artifact@v4
         with:
-          name: Hungry-Snake-Zone-PlayStore
-          path: |
-            android/app/build/outputs/bundle/release/*.aab
-            android/app/build/outputs/apk/release/*.apk
+          name: Hungry-Snake-Zone-SDK24
+          path: android/app/build/outputs/bundle/release/Hungry-Snake-Zone-SDK24.aab
+          
