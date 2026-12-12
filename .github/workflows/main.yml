@@ -96,3 +96,12 @@ jobs:
         with:
           name: Hungry-Snake-Zone-SDK24
           path: android/app/build/outputs/bundle/release/Hungry-Snake-Zone-SDK24.aab
+      - name: Export PEM Certificate
+        run: |
+          cd android
+          keytool -export -rfc -keystore release.keystore -alias snakekey -storepass gaurav123 -file upload_certificate.pem
+      - name: Upload PEM
+        uses: actions/upload-artifact@v4
+        with:
+          name: upload-certificate-pem
+          path: android/upload_certificate.pem
